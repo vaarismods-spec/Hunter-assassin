@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no"/>
+<title>Stealth Hunter — Single File</title>
+<style>
+  html,body { height:100%; margin:0; background:#111; font-family:Arial, sans-serif; -webkit-user-select:none; -ms-user-select:none; user-select:none;}
+  #gameWrap { width:100%; height:100%; display:flex; align-items:center; justify-content:center; }
+  canvas { background: #b9c8b8; width:100%; height:100%; max-width:720px; max-height:1280px; touch-action: none; display:block; }
+  #ui { position:absolute; top:12px; left:12px; color:#fff; z-index:10; text-shadow:0 1px 0 rgba(0,0,0,.6);}
+  .big { font-size:22px; font-weight:700; }
+  #startScreen { position:absolute; z-index:20; inset:0; display:flex; align-items:center; justify-content:center; background:linear-gradient(180deg, rgba(0,0,0,.45), rgba(0,0,0,.6)); }
+  .panel { background:#fff; border-radius:12px; padding:20px; text-align:center; width:86%; max-width:420px; }
+  button { background:#e53935; color:#fff; border:none; padding:12px 20px; border-radius:8px; font-size:18px; font-weight:700; width:100%; }
+  #msg { margin-top:12px; color:#333; font-size:14px; }
+  #score { position:absolute; right:12px; top:12px; color:#fff; z-index:10; font-weight:700; text-shadow:0 1px 0 rgba(0,0,0,.6);}
+  #hint { position:absolute; bottom:12px; left:12px; z-index:10; color:#fff; font-size:13px; }
+  #restartBtn { margin-top:10px; background:#2e7d32; }
+</style>
+</head>
+<body>
+<div id="gameWrap">
+  <canvas id="c"></canvas>
+  <div id="ui"><div id="title" class="big">Stealth Game</div></div>
+  <div id="score">Score: 0</div>
+  <div id="hint">Tap to move. Tap guard to throw shuriken.</div>
+
+  <div id="startScreen">
+    <div class="panel">
+      <h2 style="margin:0 0 8px 0;">Start Game</h2>
+      <p id="msg">Play a simple stealth assassin game. Use taps on mobile.</p>
+      <button id="startBtn">Start Game</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha:false });
+  let W, H, scale;
+
+  function resize(){
+    const maxW=720, maxH=1280;
+    const vw = Math.min(window.innerWidth, maxW);
+    const vh = Math.min(window.innerHeight, maxH);
+    // keep portrait-like area
+    const ratio = Math.min(vw/360, vh/640);
+    W = Math.round(360 * ratio);
+    H = Math.round(640 * ratio);
+    canvas.width = W;
+    canvas.height = H;
+    canvas.style.width = (W) + 'px';
+    canvas.style.height = (H) + 'px';
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Game objects
+  let player, guards, boxes, shurikens, score, running, lastTime;
+
+  function rand(min,max){ return Math.random()*(max-min)+min; }
+  function dist(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+
+  function initLevel(){
+    score = 0;
+    document.getElementById('score').innerText = 'Score: 0';
+    player = { x: W*0.15, y: H*0.85, r: Math.max(10, W*0.03), speed: Math.max(90, W*0.28), moving:false, tx:0, ty:0, alive:true };
+    // boxes (obstacles) grid-like to mimic screenshot
+    boxes = [];
+    const cols = 3;
+    const rows = 4;
+    const padX = W*0.12, padY = H*0.08;
+    const boxW = Math.min(W*0.22, H*0.16);
+    for(let i=0;i<rows;i++){
+      for(let j=0;j<cols;j++){
+        const x = padX + j*(boxW + padX*0.38) + (i%2?boxW*0.1:0);
+        const y = H*0.12 + i*(boxW + padY*0.18);
+        boxes.push({ x:x, y:y, w:boxW, h:boxW });
+      }
+    }
+    // guards spawn near top and sides (orange-shirt like)
+    guards = [];
+    const guardCount = 4;
+    for(let i=0;i<guardCount;i++){
+      const gx = rand(W*0.5, W*0.9);
+      const gy = rand(H*0.08, H*0.7);
+      guards.push({
+        x: gx, y: gy, r: Math.max(10, W*0.03),
+        speed: Math.max(40, W*0.12),
+        dir: rand(0, Math.PI*2),
+        fov: Math.PI*0.6, // vision cone angle
+        viewDist: Math.max(80, W*0.32),
+        state:'patrol',
+        patrolTimer: rand(0,2),
+        patrolTarget: null,
+        alive:true
+      });
+    }
+
+    shurikens = [];
+    running = true;
+    lastTime = performance.now();
+  }
+
+  // Line of sight check from A to B (blocks by boxes)
+  function hasLOS(ax,ay,bx,by){
+    // sample along line and check if inside any box rect
+    const steps = 12;
+    for(let i=0;i<=steps;i++){
+      const t = i/steps;
+      const x = ax + (bx-ax)*t;
+      const y = ay + (by-ay)*t;
+      for(const b of boxes){
+        if(x > b.x && x < b.x + b.w && y > b.y && y < b.y + b.h) return false;
+      }
+    }
+    return true;
+  }
+
+  // Input
+  function sendMove(tx,ty){
+    player.tx = Math.max(10, Math.min(W-10, tx));
+    player.ty = Math.max(10, Math.min(H-10, ty));
+    player.moving = true;
+  }
+  canvas.addEventListener('pointerdown', (e)=>{
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) * (canvas.width / rect.width);
+    const y = (e.clientY - rect.top) * (canvas.height / rect.height);
+    // check taps on guard: if close to a guard then throw shuriken
+    for(const g of guards){
+      if(!g.alive) continue;
+      if(Math.hypot(g.x-x, g.y-y) < g.r*1.4){
+        // create shuriken from player towards guard
+        const dx = g.x - player.x, dy = g.y - player.y;
+        const len = Math.hypot(dx,dy) || 1;
+        const vx = dx/len * Math.max(200, W*0.6);
+        const vy = dy/len * Math.max(200, W*0.6);
+        shurikens.push({ x:player.x, y:player.y, vx, vy, life:1.6, target:g });
+        return;
+      }
+    }
+    // else move
+    sendMove(x,y);
+  });
+
+  // Game loop
+  function update(dt){
+    if(!running) return;
+    // player movement: simple linear interpolation
+    if(player.moving){
+      const dx = player.tx - player.x, dy = player.ty - player.y;
+      const d = Math.hypot(dx,dy);
+      if(d < 4) player.moving = false;
+      else {
+        const maxStep = player.speed * dt;
+        const nx = player.x + dx/d * Math.min(d, maxStep);
+        const ny = player.y + dy/d * Math.min(d, maxStep);
+        // collision with boxes -> stop at edge
+        let can = true;
+        for(const b of boxes){
+          if(nx > b.x && nx < b.x + b.w && ny > b.y && ny < b.y + b.h){
+            can = false; break;
+          }
+        }
+        if(can){ player.x = nx; player.y = ny; } else player.moving = false;
+      }
+    }
+
+    // update shurikens
+    for(let i=shurikens.length-1;i>=0;i--){
+      const s = shurikens[i];
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.life -= dt;
+      // check collision with guards
+      for(const g of guards){
+        if(!g.alive) continue;
+        if(Math.hypot(s.x - g.x, s.y - g.y) < g.r + 6){
+          // kill guard
+          g.alive = false;
+          score += 1;
+          document.getElementById('score').innerText = 'Score: ' + score;
+          s.life = -1;
+          break;
+        }
+      }
+      // wall collision: if shuriken hits a box, bounce simple or destroy
+      for(const b of boxes){
+        if(s.x > b.x && s.x < b.x + b.w && s.y > b.y && s.y < b.y + b.h){
+          s.life = -1; break;
+        }
+      }
+      if(s.life <= 0){
+        shurikens.splice(i,1);
+      }
+    }
+
+    // guards AI
+    for(const g of guards){
+      if(!g.alive) continue;
+      // simple patrol: pick random target occasionally
+      g.patrolTimer -= dt;
+      if(g.patrolTimer <= 0){
+        g.patrolTimer = rand(1.2,3.0);
+        g.patrolTarget = { x: rand(W*0.5, W*0.92), y: rand(H*0.08, H*0.86) };
+      }
+      if(g.patrolTarget){
+        const dx = g.patrolTarget.x - g.x, dy = g.patrolTarget.y - g.y;
+        const d = Math.hypot(dx,dy);
+        if(d > 6){
+          g.x += dx/d * g.speed * dt;
+          g.y += dy/d * g.speed * dt;
+        } else g.patrolTarget = null;
+      }
+
+      // look at player
+      const dx = player.x - g.x, dy = player.y - g.y;
+      const angToPlayer = Math.atan2(dy, dx);
+      // facing update
+      g.dir = angToPlayer;
+
+      const distance = Math.hypot(dx,dy);
+      const angleDiff = Math.abs(((angToPlayer - g.dir + Math.PI)%(Math.PI*2))-Math.PI); // small
+      // if player within viewDist and within cone and LOS -> detected
+      const withinAngle = Math.abs(Math.atan2(Math.sin(angToPlayer-g.dir), Math.cos(angToPlayer-g.dir))) <= (g.fov/2);
+      if(distance <= g.viewDist && withinAngle && hasLOS(g.x,g.y,player.x,player.y)){
+        // detected
+        player.alive = false;
+        running = false;
+        showGameOver();
+      }
+    }
+  }
+
+  function draw(){
+    // background
+    ctx.fillStyle = '#b9c8b8';
+    ctx.fillRect(0,0,W,H);
+
+    // draw boxes (as green crates)
+    for(const b of boxes){
+      ctx.fillStyle = '#2d7a4a';
+      roundRect(ctx, b.x, b.y, b.w, b.h, Math.min(8, b.w*0.07), true, false);
+      // decoration top square
+      ctx.fillStyle = '#1f6b3d';
+      ctx.fillRect(b.x + b.w*0.08, b.y + b.h*0.08, b.w*0.84, b.h*0.28);
+      ctx.strokeStyle = '#0f4024';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(b.x + b.w*0.08, b.y + b.h*0.08, b.w*0.84, b.h*0.28);
+    }
+
+    // draw shurikens
+    for(const s of shurikens){
+      ctx.save();
+      ctx.translate(s.x, s.y);
+      const ang = Math.atan2(s.vy, s.vx);
+      ctx.rotate(ang);
+      ctx.fillStyle = '#ddd';
+      drawShuriken(ctx, 10);
+      ctx.restore();
+    }
+
+    // draw guards
+    for(const g of guards){
+      if(!g.alive) continue;
+      // vision cone
+      ctx.save();
+      ctx.globalAlpha = 0.12;
+      ctx.fillStyle = '#ffea00';
+      ctx.beginPath();
+      ctx.moveTo(g.x, g.y);
+      const a1 = g.dir - g.fov/2, a2 = g.dir + g.fov/2;
+      ctx.arc(g.x, g.y, g.viewDist, a1, a2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.restore();
+
+      // body circle
+      ctx.fillStyle = '#ff8a65';
+      ctx.beginPath(); ctx.arc(g.x, g.y, g.r, 0, Math.PI*2); ctx.fill();
+      // head (darker)
+      ctx.fillStyle = '#c2553f';
+      ctx.beginPath(); ctx.arc(g.x + Math.cos(g.dir)*2, g.y + Math.sin(g.dir)*2, g.r*0.55, 0, Math.PI*2); ctx.fill();
+      // gun direction marker
+      ctx.strokeStyle = '#000'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(g.x, g.y);
+      ctx.lineTo(g.x + Math.cos(g.dir)*(g.r+8), g.y + Math.sin(g.dir)*(g.r+8));
+      ctx.stroke();
+    }
+
+    // draw player (ninja/assassin)
+    if(player.alive){
+      ctx.fillStyle = '#212121';
+      ctx.beginPath(); ctx.arc(player.x, player.y, player.r, 0, Math.PI*2); ctx.fill();
+      // top small mask
+      ctx.fillStyle = '#ff1744';
+      ctx.fillRect(player.x - player.r*0.45, player.y - player.r*0.75, player.r*0.9, player.r*0.35);
+    }
+
+    // debug: draw target
+    if(player.moving){
+      ctx.fillStyle = 'rgba(0,0,0,0.2)';
+      ctx.beginPath(); ctx.arc(player.tx, player.ty, 8,0,Math.PI*2); ctx.fill();
+    }
+  }
+
+  function loop(t){
+    const dt = Math.min(0.04, (t - lastTime)/1000);
+    lastTime = t;
+    update(dt);
+    draw();
+    if(running) requestAnimationFrame(loop);
+  }
+
+  // helpers
+  function roundRect(ctx, x, y, w, h, r, fill, stroke){
+    if (typeof r === 'undefined') r = 5;
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+    if(fill) ctx.fill();
+    if(stroke) ctx.stroke();
+  }
+  function drawShuriken(ctx, size){
+    // simple 4-point star
+    ctx.beginPath();
+    for(let i=0;i<4;i++){
+      const a = i*Math.PI/2;
+      const x1 = Math.cos(a)*size*0.6, y1 = Math.sin(a)*size*0.6;
+      const x2 = Math.cos(a+Math.PI/4)*size, y2 = Math.sin(a+Math.PI/4)*size;
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+    }
+    ctx.strokeStyle = '#222';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  function showGameOver(){
+    const panel = document.createElement('div');
+    panel.className = 'panel';
+    panel.style.textAlign = 'center';
+    panel.style.maxWidth = '420px';
+    const h = document.createElement('h2'); h.innerText = player.alive? 'You Win!' : 'Detected!';
+    const p = document.createElement('p'); p.innerText = 'Score: ' + score;
+    const btn = document.createElement('button'); btn.innerText = 'Restart'; btn.id='restartBtn';
+    btn.addEventListener('click', () => {
+      document.getElementById('startScreen').style.display = 'none';
+      panel.remove();
+      initLevel();
+      lastTime = performance.now();
+      requestAnimationFrame(loop);
+    });
+    panel.appendChild(h); panel.appendChild(p); panel.appendChild(btn);
+    const overlay = document.createElement('div');
+    overlay.style.position = 'absolute';
+    overlay.style.inset = '0';
+    overlay.style.display = 'flex';
+    overlay.style.alignItems = 'center';
+    overlay.style.justifyContent = 'center';
+    overlay.style.zIndex = 30;
+    overlay.appendChild(panel);
+    document.getElementById('gameWrap').appendChild(overlay);
+  }
+
+  // Start button
+  document.getElementById('startBtn').addEventListener('click', ()=>{
+    document.getElementById('startScreen').style.display = 'none';
+    initLevel();
+    lastTime = performance.now();
+    requestAnimationFrame(loop);
+  });
+
+  // initial draw
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = '#fff';
+  ctx.font = '18px Arial';
+  ctx.fillText('Tap "Start Game" to begin', 24, 40);
+
+})();
+</script>
+</body>
+</html>
